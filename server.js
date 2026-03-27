@@ -1,4 +1,4 @@
-﻿const express = require("express");
+const express = require("express");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
@@ -11,7 +11,9 @@ require("dotenv").config();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "very_secret_key_change_me";
 const MAX_FILE_SIZE_MB = Number(process.env.MAX_FILE_SIZE_MB || 10);
-const MONGO_URI = process.env.MONGO_URI || "mongodb://127.0.0.1:27017";
+const STORAGE_MODE = String(process.env.STORAGE_MODE || "json").trim().toLowerCase();
+const MONGO_URI = String(process.env.MONGO_URI || "").trim();
+const USE_MONGO = STORAGE_MODE === "mongo" || STORAGE_MODE === "mongodb";
 
 function getMongoDbName(uri) {
   try {
@@ -75,6 +77,11 @@ function normalizeDb(parsed) {
 }
 
 function loadDbFromJsonBackup() {
+  const dataDirPath = path.dirname(dataPath);
+  if (!fs.existsSync(dataDirPath)) {
+    fs.mkdirSync(dataDirPath, { recursive: true });
+  }
+
   if (!fs.existsSync(dataPath)) {
     fs.writeFileSync(dataPath, JSON.stringify(cloneEmptyDb(), null, 2), "utf8");
     return cloneEmptyDb();
@@ -87,6 +94,13 @@ function loadDbFromJsonBackup() {
 let db = cloneEmptyDb();
 let mongoClient;
 let appStateCollection;
+
+function ensureRuntimeDirs() {
+  const uploadsDirPath = path.join(__dirname, "uploads");
+  if (!fs.existsSync(uploadsDirPath)) {
+    fs.mkdirSync(uploadsDirPath, { recursive: true });
+  }
+}
 
 async function loadDbFromMongo() {
   mongoClient = new MongoClient(MONGO_URI);
@@ -106,6 +120,32 @@ async function loadDbFromMongo() {
     { _id: "main", data: db, updated_at: new Date().toISOString() },
     { upsert: true }
   );
+}
+
+async function initStorage() {
+  if (!USE_MONGO) {
+    db = loadDbFromJsonBackup();
+    appStateCollection = null;
+    console.log("Storage mode: JSON file (MongoDB disabled)");
+    return;
+  }
+
+  if (!MONGO_URI) {
+    console.warn("Storage mode is MongoDB, but MONGO_URI is empty. Switching to JSON file mode.");
+    db = loadDbFromJsonBackup();
+    appStateCollection = null;
+    return;
+  }
+
+  try {
+    await loadDbFromMongo();
+    console.log(`Storage mode: MongoDB (${MONGO_URI}/${MONGO_DB_NAME})`);
+  } catch (error) {
+    console.warn("MongoDB connection failed, switching to JSON file mode.");
+    console.warn(error.message);
+    db = loadDbFromJsonBackup();
+    appStateCollection = null;
+  }
 }
 
 function saveDb() {
@@ -1008,19 +1048,19 @@ app.get("*", (_, res) => {
 });
 
 async function bootstrap() {
-  await loadDbFromMongo();
+  ensureRuntimeDirs();
+  await initStorage();
   seedData();
 
   app.listen(PORT, () => {
     console.log(`LMS server started on http://localhost:${PORT}`);
-    console.log(`MongoDB connected: ${MONGO_URI}/${MONGO_DB_NAME}`);
     console.log("Demo admin: admin@lms.local / admin123");
     console.log("Demo student: student@lms.local / student123");
   });
 }
 
 bootstrap().catch((error) => {
-  console.error("MongoDB connection failed. Configure MONGO_URI and start MongoDB server.");
+  console.error("Server startup failed.");
   console.error(error.message);
   process.exit(1);
 });
